@@ -1,0 +1,249 @@
+# Public CI bridge. Application source stays in the private repository
+# Nullear/project-unf and is checked out with a repository-scoped token.
+# Only this workflow lives here: never upload private artifacts to this repo.
+name: Unsigned iOS IPA (bridge)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-ipa
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSION: "4.5.2"
+  DOTNET_VERSION: "8.0.x"
+  XCODE_VERSION: "16.4"
+  PROJECT_NAME: "UnFalsus"
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  PRIVATE_REPO: "Nullear/project-unf"
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: Nullear/project-unf
+          ref: master
+          token: ${{ secrets.UNF_PAT }}
+          persist-credentials: false
+
+      - name: Pin Xcode and verify iPhone SDK
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          sudo xcodebuild -license accept
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore Godot app cache
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/godot/Godot_mono.app
+          key: macos-godot-${{ env.GODOT_VERSION }}-mono-app-v1
+
+      - name: Restore export templates cache
+        id: templates-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Application Support/Godot/export_templates/${{ env.GODOT_VERSION }}.stable.mono
+          key: macos-godot-${{ env.GODOT_VERSION }}-mono-templates-v1
+
+      - name: Restore .NET iOS workload cache
+        id: workload-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.dotnet/packs
+            ~/.dotnet/sdk-manifests
+            ~/.dotnet/metadata
+            ~/.dotnet/workloadsets
+          key: macos-dotnet8-ios-workload-v1
+
+      - name: Download Godot Mono editor
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          mkdir -p "$RUNNER_TEMP/godot"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/godot.zip" \
+            "$BASE/Godot_v${GODOT_VERSION}-stable_mono_macos.universal.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          test -x "$RUNNER_TEMP/godot/Godot_mono.app/Contents/MacOS/Godot"
+          echo "GODOT=$RUNNER_TEMP/godot/Godot_mono.app/Contents/MacOS/Godot" >> "$GITHUB_ENV"
+
+      - name: Use cached Godot path
+        if: steps.godot-cache.outputs.cache-hit == 'true'
+        run: echo "GODOT=$RUNNER_TEMP/godot/Godot_mono.app/Contents/MacOS/Godot" >> "$GITHUB_ENV"
+
+      - name: Install mono export templates
+        if: steps.templates-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          TD="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable.mono"
+          mkdir -p "$TD" "$RUNNER_TEMP/tpl"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/templates.tpz" \
+            "$BASE/Godot_v${GODOT_VERSION}-stable_mono_export_templates.tpz"
+          unzip -q "$RUNNER_TEMP/templates.tpz" -d "$RUNNER_TEMP/tpl"
+          cp -R "$RUNNER_TEMP/tpl/templates/"* "$TD/"
+          test -f "$TD/ios.zip"
+
+      - name: Install .NET iOS workload
+        if: steps.workload-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dotnet workload install ios
+          dotnet workload list
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          "$GODOT" --headless --version
+          dotnet --version
+          dotnet workload list | grep -i '^ios' || { echo "ios workload missing"; exit 1; }
+
+      - name: Verify cloud-save serialization without reflection
+        run: |
+          set -euo pipefail
+          dotnet run --project ReferenceOnly/CloudSaveAotRegression/CloudSaveAotRegression.csproj --configuration Release
+
+      - name: Build iOS hardware video decoder
+        run: |
+          set -euo pipefail
+          cmake -S NativeVideo -B .godot/native-video-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          cmake --build .godot/native-video-ios --config Release
+          cmake --install .godot/native-video-ios --config Release --prefix "$PWD/NativeVideo/bin/ios-arm64"
+          test -s NativeVideo/bin/ios-arm64/libarc_video.a
+
+      - name: Prepare unsigned iOS export preset
+        run: |
+          set -euo pipefail
+          # Work on a copy; never modify the repo's export_presets.cfg.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("export_presets.cfg")
+          s = p.read_text()
+          # Keep the whole file: Godot requires presets to start at [preset.0].
+          # Rewrite only fields inside the iOS preset section.
+          head, marker, rest = s.partition("[preset.1]")
+          ios = marker + rest
+          ios = ios.replace('export_path="bin/Un Falsus.ipa"',
+                            'export_path="build/ios/UnFalsus.ipa"')
+          ios = ios.replace('application/app_store_team_id="H76U67AF26"',
+                            'application/app_store_team_id="0000000000"')
+          ios = ios.replace('application/export_method_release=0',
+                            'application/export_method_release=1')
+          ios = ios.replace('application/export_project_only=false',
+                            'application/export_project_only=true')
+          # Keep PCK plaintext: stock Godot iOS templates bake an all-zero
+          # script_encryption_key, so they cannot decrypt a PCK made with our
+          # key (repo secret GODOT_SCRIPT_ENCRYPTION_KEY). Re-enable only when
+          # a custom iOS export template built with that key is available.
+          ios = ios.replace('encrypt_pck=true', 'encrypt_pck=false')
+          ios = ios.replace('encrypt_directory=true', 'encrypt_directory=false')
+          ios = ios.replace('application/short_version=""',
+                            'application/short_version="1.1.1"')
+          ios = ios.replace('application/version=""',
+                            'application/version="12"')
+          Path("export_presets.cfg").write_text(head + ios)
+          print("--- unsigned iOS preset ---")
+          for line in (head + ios).splitlines():
+              if any(k in line for k in ("export_path", "app_store_team_id",
+                     "export_method", "export_project_only", "code_sign_identity")):
+                  print(line)
+          PY
+
+      - name: Import resources
+        run: |
+          set -euo pipefail
+          "$GODOT" --headless --path . --import
+
+      - name: Export Xcode project
+        run: |
+          set -euo pipefail
+          rm -rf build/ios/UnFalsus.xcodeproj build/ios/UnFalsus build/ios/UnFalsus.ipa
+          mkdir -p build/ios
+          "$GODOT" --headless --path . --export-release "iOS" "$PWD/build/ios/UnFalsus.ipa"
+          test -d build/ios/UnFalsus.xcodeproj
+          echo "--- exported files ---"
+          find build/ios -maxdepth 2 -type f | head -30
+
+      - name: Build unsigned app
+        run: |
+          set -euo pipefail
+          cd build/ios
+          SCHEME="$(xcodebuild -list -project UnFalsus.xcodeproj \
+            | awk '/Schemes:/{getline; gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit}')"
+          echo "scheme=$SCHEME"
+          test -n "$SCHEME"
+          xcodebuild \
+            -project UnFalsus.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CONFIGURATION_BUILD_DIR="$PWD/unsigned" \
+            -derivedDataPath "$PWD/derived" \
+            build
+          APP="$(find "$PWD/unsigned" -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Built $APP"
+
+      - name: Pack unsigned IPA
+        run: |
+          set -euo pipefail
+          cd build/ios
+          rm -rf ipa-root UnFalsus-unsigned.ipa
+          mkdir -p ipa-root/Payload
+          ditto "$APP" "ipa-root/Payload/UnFalsus.app"
+          codesign --remove-signature "ipa-root/Payload/UnFalsus.app" 2>/dev/null || true
+          rm -rf "ipa-root/Payload/UnFalsus.app/_CodeSignature"
+          # IPA top level must be Payload/, not the staging dir. Pack from inside it.
+          (cd ipa-root && /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload "../UnFalsus-unsigned.ipa")
+          echo "--- IPA top-level entries ---"
+          unzip -Z1 UnFalsus-unsigned.ipa | cut -d/ -f1 | sort -u
+          unzip -l UnFalsus-unsigned.ipa | head -20
+          shasum -a 256 UnFalsus-unsigned.ipa
+
+      - name: Publish unsigned IPA to private release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.UNF_PAT }}
+        run: |
+          set -euo pipefail
+          test -s build/ios/UnFalsus-unsigned.ipa
+          PRIVATE_SHA="$(gh api "repos/${PRIVATE_REPO}/commits/master" --jq .sha)"
+          NOTES="Unsigned development IPA. A stock iPhone cannot install this directly; re-sign with Sideloadly or AltStore first.
+          Commit: ${PRIVATE_SHA}"
+          if gh release view ios-unsigned --repo "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release upload ios-unsigned build/ios/UnFalsus-unsigned.ipa --repo "$PRIVATE_REPO" --clobber
+            gh release edit ios-unsigned --repo "$PRIVATE_REPO" --title "Un Falsus 未签名 IPA" --notes "$NOTES"
+          else
+            gh release create ios-unsigned build/ios/UnFalsus-unsigned.ipa \
+              --repo "$PRIVATE_REPO" --target master \
+              --title "Un Falsus 未签名 IPA" --notes "$NOTES"
+          fi
