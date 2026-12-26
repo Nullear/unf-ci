@@ -161,9 +161,9 @@ jobs:
           ios = ios.replace('encrypt_pck=true', 'encrypt_pck=false')
           ios = ios.replace('encrypt_directory=true', 'encrypt_directory=false')
           ios = ios.replace('application/short_version=""',
-                            'application/short_version="1.3.1b"')
+                            'application/short_version="1.2.26"')
           ios = ios.replace('application/version=""',
-                            'application/version="25"')
+                            'application/version="26"')
           Path("export_presets.cfg").write_text(head + ios)
           print("--- unsigned iOS preset ---")
           for line in (head + ios).splitlines():
